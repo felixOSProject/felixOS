@@ -17,6 +17,13 @@ UEFI; есть VGA-консоль и ввод с PS/2 **и** USB-клавиат�
 подтверждена: последний отчёт («оно не работает») пришёл без лога, а
 именно лог и есть единственный источник данных.
 
+**Текущая сборка (2026-12-23): контроллерный слой переписан портом с
+OpenBSD** (`ferrix-init/src/xhci.c`, см. раздел «Порт с OpenBSD» в конце).
+Старые гипотезы про CRCR/Command Stop в этом коде больше не актуальны:
+OpenBSD-протокол не делает readback CRCR и не использует Command Stop.
+`ferrix-hw.iso` md5 `b958c9fb666385cd9002f0b4c725b50b` — её и проверять
+на железе.
+
 **Железо**
 
 | | |
@@ -185,6 +192,70 @@ DCBAA попало в `0x18`, то есть в CRCR. Контроллер ста
 - Проверено в QEMU: `test_usb.sh` 6/6, `test_usb_multi.py` PASS,
   `test_iommu.sh` 3/3, `test_scroll.sh` OK, плюс отдельный тест
   attach → type → detach → reattach → type (PASS).
+
+**Порт с OpenBSD (2026-12-23)**
+
+После сообщения «всё равно ничего не видит» (опять без лога с железа)
+контроллерный слой `ferrix-init/src/xhci.c` переписан с нуля по OpenBSD
+`sys/dev/usb/xhci.c` (rev 1.20) + `xhcireg.h`/`xhcivar.h`. Фреймворк
+(`bus_dma`, `usbd`, `hubd`, потоки/IRQ) остался наш, перенесён именно
+протокол работы с контроллером — то, что делают одинаково Linux, OpenBSD
+и QEMU. Что теперь сделано буквально как в OpenBSD:
+
+- **64-битные регистры только парами 32-битных LO/HI** (`CRCR`, `DCBAAP`,
+  `ERSTBA`, `ERDP`): `XOWRITE4(CRCR_LO, ptr | RCS); XOWRITE4(CRCR_HI,
+  ptr >> 32)`. Никаких 64-битных записей, никакого Command Stop, никакой
+  проверки readback CRCR — OpenBSD этого не делает.
+- **Сброс**: `USBCMD = 0` → ждать `HCH` (100×1 мс); `USBCMD = HCRST` →
+  ждать снятия `HCRST` и `CNR` (100×1 мс).
+- **Порядок `xhci_config`**: `CONFIG` (с сохранением старших бит) →
+  `DCBAAP` → `CRCR | RCS` → `ERSTSZ(0)=1` → `ERSTBA` → `ERDP` →
+  `IMAN |= INTR_ENA` → `IMOD = 0x1F4` → `USBCMD = INTE|RS`.
+- **Кольца**: модель `index`/`toggle` как в `ring_produce`/`ring_consume`;
+  Link TRB с `CHAIN`-фиксом и переключением cycle при обороте; после
+  разбора событий `ERDP = dequeue | BUSY(1<<3)`.
+- **Port Status Change Event**: port id из `d0[31:24]`; ACK change-битов
+  через `PORTSC & ~PS_CLEAR (0x80ff01ff)` | change.
+- **Power-on портов** через `PS_PP` (1<<9) с ожиданием 20 мс — раньше
+  драйвер этого не делал вовсе.
+- **Скорости**: константы OpenBSD — это кодировка `PORTSC`:
+  `FULL=1, LOW=2, HIGH=3, SUPER=4` (в прежнем драйвере LOW/FULL были
+  перепутаны).
+- **Address Device дважды**: сначала с `BSR=1` (слот в Default state,
+  читаем 8 байт device descriptor, уточняем `bMaxPacketSize0`), затем с
+  `BSR=0`. OpenBSD делает так специально: Low/Full-speed устройства не
+  принимают `SET_ADDRESS`, пока не прочитан дескриптор.
+- **Control-трансферы** — TRB как в `xhci_device_ctrl_start`: Setup с
+  `IDT` и `TRT_IN/TRT_OUT`, Data с `DIR_IN|ISP` для чтения и `TDREM` в
+  длине, Status с `IOC` и `DIR_IN` при `wLength==0 || !dir_in`; короткий
+  пакет на Data TRB игнорируется, успех — `CC=1` (Success) или `CC=13`
+  (Short Transfer).
+- **Контексты эндпоинтов**: `info_hi = CERR(3)<<1 | EPTYPE<<3 | MAXB<<8 |
+  MPS<<16` (control=4, interrupt IN=7), `txinfo = ESIT<<16 | ATL`,
+  интервалы по `xhci_pipe_interval` (Full/Low interrupt:
+  `fls(clamp(bInterval,1,255)) - 1 + 3`; High/Super: `clamp(bInterval,
+  1,16) - 1`), `maxburst` по `xhci_pipe_maxburst`.
+- **Таймауты**: команда 500 мс, Address Device 1000 мс.
+- Хотплаг, HID-декодер, MSI/MSI-X и диагностика на VGA сохранены.
+
+Проверено в QEMU на этой сборке: `test_usb.sh` 6/6 OK,
+`test_usb_multi.py` PASS, `test_iommu.sh` 3/3 OK, `test_scroll.sh` OK
+(serial-порядок возрастает), отдельный hotplug-тест
+(attach → `echo hot` → detach → reattach → `echo again`) PASS.
+
+Что смотреть в логе с железа (новые строки):
+`xhci: version=... caplen=... op=... rt=... db=...`,
+`xhci: slots=... ports=... ctx=... hccp1=... ppc=...`,
+`xhci: reset ok` (или `halt timeout` / `reset timeout`),
+`xhci: hcs2=... scratchpads=...`,
+`xhci: config slots=... dcbaap=... crcr=... erstsz=1 erdp=... usbcmd=0x5 usbsts=0x0`,
+`xhci: noop ok` (или `cmd timeout type=...` + дамп состояния),
+`xhci: scan port N portsc=... speed=...`,
+`xhci: port N reset attempt/done/ready`, `xhci: slot=N`,
+`xhci: addressed (default state, bsr=1)`, `xhci: addressed`,
+`xhci: keyboard armed (dci=N)`. Если `noop ok`, но клавиатуры нет —
+`xhci: no HID boot keyboard on any port` и хотплаг продолжает следить
+за портами.
 
 ---
 
