@@ -51,11 +51,21 @@ UEFI; есть VGA-консоль и ввод с PS/2 **и** USB-клавиат�
   `struct xhci_op_regs` в Linux `drivers/usb/host/xhci.h` и подтверждено
   probe-ом. Промежуточная «правка» на `0x10/0x18/0x20` была регрессией:
   она записывала DCBAA в CRCR.
-- Раскладка Event TRB (CC в `dword3[31:24]` для 1.0 против `dword2` для
-  0.95) — определяется bootstrap-ом по No-Op на слоте 0.
+- Раскладка Event TRB: **Completion Code в `dword2[31:24]`, Slot ID в
+  `dword3[31:24]`, Endpoint ID в `dword3[20:16]`** — это спековая
+  раскладка, и так же её читают Linux (`TRB_TO_PORT_ID`/event decode),
+  OpenBSD (`XHCI_TRB_GET_CODE(trb_status)`, `XHCI_TRB_GET_SLOT(trb_flags)`)
+  и QEMU (`ev_trb.status = length | ccode << 24`). Раньше драйвер по
+  умолчанию читал CC из `dword3`, что неверно; теперь `_evt_cc_in_d2 = true`
+  по умолчанию, а bootstrap-No-Op лишь подтверждает/переключает.
+- **Port ID в Port Status Change Event читается из `dword0[31:24]`**, а не
+  из `dword2` (там reserved и всегда 0). Из-за этого `ack_port_event()`
+  получал port=0, молча выходил и **никогда не сбрасывал change-биты**;
+  контроллер переставлял одно и то же событие, пока кольцо событий не
+  забивалось и все завершения не вставали. Сверено с OpenBSD
+  (`XHCI_TRB_PORTID` над `trb_paddr`), Linux (`field[0]`) и QEMU
+  (`ev_trb.parameter = event->ptr`).
 - Slot Type в Enable Slot — `dword3[4:0]`, не `dword1[15:8]`.
-- Port Status Change Event не подтверждались → очередь событий забивалась
-  одинаковыми событиями, и все завершения останавливались.
 - Link TRB командного кольца без cycle-бита → кольцо ломалось на первом
   обороте.
 - Scratchpad-буферы не выделялись вообще: `Max Scratchpad Buffers` лежит в
@@ -63,6 +73,31 @@ UEFI; есть VGA-консоль и ввод с PS/2 **и** USB-клавиат�
   адрес массива из DCBAA[0] и без него не завершает ни одной команды.
 - `probe_op_space()` писал маркеры в DCBAAP/CONFIG и обнулял их, то есть
   ломал состояние, которое диагностировал.
+- CONFIG пишется с сохранением старших бит (как в OpenBSD `xhci_config`).
+
+**Сверка с OpenBSD (`sys/dev/usb/xhci.c`, `xhcireg.h`, `xhcivar.h`)**
+
+Буквальный порт невозможен: OpenBSD-драйвер (3376 строк) стоит на
+`bus_dma`, `usbd`-фреймворке (`usbdivar.h`, `usb_mem.c`, `usb.c`),
+`malloc/pool`, `rwlock`, `timeout` и `taskq`. У нас seL4 root-task без
+кучи, потоков и IRQ-нитей, поэтому перенесена не «обвязка», а
+**регистровый протокол** — то, что общее для обеих систем. Сверено:
+
+| Что | OpenBSD | У нас |
+|---|---|---|
+| Смещения op-регистров | `CRCR 0x18`, `DCBAAP 0x30`, `CONFIG 0x38`, `PORTSC(n)=0x3f0+0x10n` | совпадает |
+| Runtime-смещения | `IMAN 0x20`, `IMOD 0x24`, `ERSTSZ 0x28`, `ERSTBA 0x30`, `ERDP 0x38` | совпадает |
+| Cap-смещения | `DBOFF 0x14`, `RTSOFF 0x18` | совпадает |
+| Scratchpad | `((x>>16)&0x3e0) \| ((x>>27)&0x1f)` | совпадает |
+| Event TRB | CC `d2[31:24]`, slot `d3[31:24]`, EP `d3[20:16]` | исправлено (см. выше) |
+| Port ID | `d0[31:24]` | исправлено |
+| Сброс HC | `USBCMD=0` → ждать `HCH`; `HCRST` → ждать `HCRST=0` и `CNR=0` | совпадает |
+| Старт | `CONFIG` → `DCBAAP` → `CRCR` → `ERSTSZ/BA/ERDP` → `IMAN/IMOD` → `USBCMD=INTE\|RS` | порядок тот же (CONFIG теперь с сохранением старших бит) |
+| Reset порта | `read & ~PS_CLEAR \| PR`, change-биты сбрасываются отдельно | эквивалентно (`port_neutral`) |
+| Link TRB | `TYPE_LINK \| LINKSEG \| CYCLE` | совпадает |
+
+Вывод: расхождения были именно в декодировании событий (Port ID и
+умолчание раскладки Event TRB), а не в последовательности инициализации.
 
 **Почему лог выглядел невозможным — рабочая версия**
 
